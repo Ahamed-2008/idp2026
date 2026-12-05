@@ -6,7 +6,7 @@ into a high-performance, normalized SQLite database.
 
 Schema highlights:
   - PRAGMA foreign_keys = ON enforced on all connections
-  - threads: thread_id (folder name), source_tweet_id (structure.json root),
+    - threads: thread_id (folder/source tweet ID), source_tweet_id (canonical source),
              raw true_flag and misinformation, nullable veracity
   - tweets: composite primary key (thread_id, tweet_id), INSERT OR IGNORE,
             created_ms with Twitter Snowflake fallback, optional raw_json
@@ -22,7 +22,9 @@ Note on features:
 
 import argparse
 import json
+import logging
 import os
+import re
 import sqlite3
 import sys
 from datetime import datetime, timezone
@@ -214,7 +216,9 @@ def flatten_structure(
     parent_id: str,
     depth: int,
     edges: List[Tuple[str, str, int]],
-    seen_children: Set[str]
+    seen_children: Set[str],
+    known_tweet_ids: Set[str],
+    source_tweet_id: str,
 ):
     """
     Recursively walks structure.json's reply tree, flattening to (child_id, parent_id, depth).
@@ -222,12 +226,65 @@ def flatten_structure(
     """
     if not isinstance(tree, dict):
         return
-    for child_id, children in tree.items():
-        if child_id not in seen_children:
-            seen_children.add(child_id)
-            edges.append((child_id, parent_id, depth))
-        if isinstance(children, dict) and children:
-            flatten_structure(children, child_id, depth + 1, edges, seen_children)
+    for raw_child_id, children in tree.items():
+        child_ids = resolve_structure_key(str(raw_child_id), known_tweet_ids)
+        if not child_ids:
+            continue
+        malformed_key = str(raw_child_id) not in child_ids
+        for child_id in child_ids:
+            edge_parent = source_tweet_id if malformed_key else parent_id
+            edge_depth = 1 if malformed_key else depth
+            if child_id in seen_children:
+                logging.warning(
+                    "Repeated child ID %s in thread %s; keeping its first parent",
+                    child_id,
+                    source_tweet_id,
+                )
+            else:
+                seen_children.add(child_id)
+                edges.append((child_id, edge_parent, edge_depth))
+            if isinstance(children, dict) and children:
+                flatten_structure(
+                    children,
+                    child_id,
+                    edge_depth + 1,
+                    edges,
+                    seen_children,
+                    known_tweet_ids,
+                    source_tweet_id,
+                )
+
+
+def resolve_structure_key(raw_key: str, known_tweet_ids: Set[str]) -> List[str]:
+    """Resolve one hierarchy key, splitting malformed joined IDs when possible."""
+    if raw_key in known_tweet_ids or raw_key.isdigit():
+        return [raw_key]
+
+    digit_text = "".join(re.findall(r"\d+", raw_key))
+    solutions: Dict[int, Optional[List[str]]] = {len(digit_text): []}
+    ambiguous: Set[int] = set()
+    for start in range(len(digit_text) - 1, -1, -1):
+        matches = []
+        for end in range(start + 1, len(digit_text) + 1):
+            candidate = digit_text[start:end]
+            if candidate in known_tweet_ids and end in solutions and start not in ambiguous:
+                matches.append((candidate, end))
+        if len(matches) == 1:
+            candidate, end = matches[0]
+            solutions[start] = [candidate] + (solutions[end] or [])
+        elif len(matches) > 1:
+            paths = [solutions[end] for _, end in matches if end in solutions]
+            if len(paths) == 1:
+                solutions[start] = [matches[0][0]] + (paths[0] or [])
+            else:
+                ambiguous.add(start)
+
+    resolved = solutions.get(0)
+    if resolved:
+        logging.warning("Split malformed structure key %r into tweet IDs %s", raw_key, resolved)
+        return resolved
+    logging.warning("Could not resolve malformed structure key %r", raw_key)
+    return []
 
 
 def process_thread(
@@ -263,29 +320,14 @@ def process_thread(
     true_flag = str(true_raw) if true_raw is not None else None
 
     # 2. Structure
-    structure = load_json_file(structure_path)
-    source_tweet_id = None
-    direct_replies = {}
+    structure_value = load_json_file(structure_path)
+    structure = structure_value if isinstance(structure_value, dict) else {}
+    source_tweet_id = thread_id
 
-    if structure:
-        if thread_id in structure:
-            source_tweet_id = thread_id
-            direct_replies = structure[thread_id]
-        elif len(structure) == 1:
-            source_tweet_id = next(iter(structure.keys()))
-            direct_replies = structure[source_tweet_id]
-        else:
-            # Multi-key structure: pick key with non-empty dict or first key
-            keys_with_children = [k for k, v in structure.items() if isinstance(v, dict) and len(v) > 0]
-            source_tweet_id = keys_with_children[0] if keys_with_children else next(iter(structure.keys()))
-            direct_replies = structure[source_tweet_id]
-    else:
-        source_tweet_id = thread_id
-
-    # Fallback to source tweet file if structure had no keys
-    source_files = [f for f in source_dir.glob("*.json") if not f.name.startswith("._")] if source_dir.exists() else []
-    if not source_tweet_id and source_files:
-        source_tweet_id = source_files[0].stem
+    source_files = [
+        path for path in source_dir.glob("*.json")
+        if not path.name.startswith("._")
+    ] if source_dir.exists() else []
 
     thread_row = {
         "thread_id": thread_id,
@@ -373,9 +415,48 @@ def process_thread(
     interaction_rows = []
     edges: List[Tuple[str, str, int]] = []
     seen_children: Set[str] = set()
+    known_tweet_ids = {thread_id}
+    known_tweet_ids.update(path.stem for path in source_files)
+    known_tweet_ids.update(
+        path.stem for path in reactions_dir.glob("*.json")
+        if not path.name.startswith("._")
+    ) if reactions_dir.exists() else None
 
-    if isinstance(direct_replies, dict):
-        flatten_structure(direct_replies, source_tweet_id, 1, edges, seen_children)
+    for raw_root_id, root_children in structure.items():
+        root_ids = resolve_structure_key(str(raw_root_id), known_tweet_ids)
+        if not root_ids:
+            continue
+        malformed_root = str(raw_root_id) not in root_ids
+        if not malformed_root and root_ids == [source_tweet_id]:
+            flatten_structure(
+                root_children,
+                source_tweet_id,
+                1,
+                edges,
+                seen_children,
+                known_tweet_ids,
+                source_tweet_id,
+            )
+            continue
+        for root_id in root_ids:
+            if root_id in seen_children:
+                logging.warning(
+                    "Repeated child ID %s in thread %s; keeping its first parent",
+                    root_id,
+                    source_tweet_id,
+                )
+            else:
+                seen_children.add(root_id)
+                edges.append((root_id, source_tweet_id, 1))
+            flatten_structure(
+                root_children,
+                root_id,
+                2,
+                edges,
+                seen_children,
+                known_tweet_ids,
+                source_tweet_id,
+            )
 
     for child_id, parent_id, depth in edges:
         child_data = reaction_data_map.get(child_id)

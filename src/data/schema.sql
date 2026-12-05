@@ -20,7 +20,7 @@ PRAGMA foreign_keys = ON;
 -- ----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS threads (
     thread_id           TEXT PRIMARY KEY,              -- Thread folder name (root tweet ID)
-    source_tweet_id     TEXT,                          -- Root key from structure.json (retains ID precision)
+    source_tweet_id     TEXT,                          -- Canonical source tweet ID (same as thread_id)
     event               TEXT NOT NULL,                 -- Event name (e.g., 'charliehebdo', 'ferguson')
     is_rumour           TEXT NOT NULL,                 -- 'rumour' or 'non-rumour'
     category            TEXT,                          -- Claim story headline (e.g., 'Mike Brown was shot 10 times')

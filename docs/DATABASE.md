@@ -11,6 +11,8 @@
 
 The **PHEME SQLite Database** (`pheme.db`) consolidates **over 100,000 scattered JSON files** from the PHEME 9-event dataset into a normalized, single-file relational database. It serves as the primary data store for the **Q-MisinfoGuard** pipeline, feeding graph construction ([build_propagation_graph.py](file:///home/guru-saran/Documents/idp2026/src/graph/build_propagation_graph.py)), GNN spread modeling (Phase 2), and intervention optimization (Phase 3).
 
+Current rebuilt database totals: 6,425 threads, 104,582 tweets, 95,321 interactions, 0 interaction children without a tweet row, and 5,083 evidence links. The interaction total increased by 406 after retaining every structure root and repairing the joined-ID key in the ebola-essien thread.
+
 ### Entity-Relationship Diagram
 
 ```mermaid
@@ -21,7 +23,7 @@ erDiagram
 
     threads {
         TEXT thread_id PK "Folder name (root tweet ID)"
-        TEXT source_tweet_id "Root key from structure.json"
+        TEXT source_tweet_id "Canonical source tweet ID (same as thread_id)"
         TEXT event "Event identifier (e.g. charliehebdo)"
         TEXT is_rumour "'rumour' or 'non-rumour'"
         TEXT category "Story headline or claim topic"
@@ -80,7 +82,7 @@ Stores ground-truth claim metadata and veracity labels for each conversational c
 | Column | Type | Constraints | Description |
 | :--- | :--- | :--- | :--- |
 | `thread_id` | `TEXT` | `PRIMARY KEY` | Thread folder name (root tweet ID string). |
-| `source_tweet_id` | `TEXT` | | Root key from `structure.json`. Accounts for upstream 64-bit integer precision loss. |
+| `source_tweet_id` | `TEXT` | | Canonical source tweet ID, matching `thread_id`. |
 | `event` | `TEXT` | `NOT NULL` | Event code: `charliehebdo`, `ebola-essien`, `ferguson`, `germanwings-crash`, `gurlitt`, `ottawashooting`, `prince-toronto`, `putinmissing`, `sydneysiege`. |
 | `is_rumour` | `TEXT` | `NOT NULL` | Categorization: `'rumour'` or `'non-rumour'`. |
 | `category` | `TEXT` | | The specific rumor topic or claim headline (e.g., *"Mike Brown was shot 10 times"*). |
