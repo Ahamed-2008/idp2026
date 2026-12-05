@@ -52,6 +52,17 @@ def parse_timestamp(raw_created_at: str) -> str:
         return raw_created_at
 
 
+def is_ignored_name(name: str) -> bool:
+    n = str(name)
+    return n.startswith("._") or n == "__MACOSX" or n == ".DS_Store"
+
+
+def visible_entries(path: Path):
+    if not path.exists():
+        return []
+    return [p for p in path.iterdir() if not is_ignored_name(p.name)]
+
+
 def load_tweet_json(path: Path) -> dict:
     """Load a single tweet's JSON file. Returns {} if missing/corrupt so one
     bad file doesn't kill the whole conversion run."""
@@ -168,18 +179,21 @@ def process_thread(thread_dir: Path, label: str, event_name: str) -> tuple:
     if not source_dir.exists():
         source_dir = thread_dir / "source-tweet"
 
-    source_files = list(source_dir.glob("*.json")) if source_dir.exists() else []
+    source_files = [
+        p for p in visible_entries(source_dir)
+        if p.is_file() and p.suffix == ".json" and not is_ignored_name(p.name)
+    ] if source_dir.exists() else []
     if not source_files:
         print(f"  WARNING: no source tweet found in {thread_dir} - skipping")
         return rows, None, empty_diagnostics
-    source_tweet_id = source_files[0].stem
+    source_tweet_id = str(source_files[0].stem)
     source_tweet = load_tweet_json(source_files[0])
     source_user = source_tweet.get("user", {})
 
     # Record the source tweet itself as a node with no parent (parent_id="")
     rows.append({
         "post_id": source_tweet_id,
-        "user_id": source_user.get("id_str", source_user.get("id", "")),
+        "user_id": str(source_user.get("id_str", source_user.get("id", ""))),
         "parent_id": "",
         "parent_type": "root",
         "interaction_type": "source",
@@ -191,10 +205,11 @@ def process_thread(thread_dir: Path, label: str, event_name: str) -> tuple:
     # info when we walk the structure tree
     reaction_lookup = {}
     if reactions_dir.exists():
-        for reaction_file in reactions_dir.glob("*.json"):
-            data = load_tweet_json(reaction_file)
-            if data:
-                reaction_lookup[reaction_file.stem] = data
+        for reaction_file in visible_entries(reactions_dir):
+            if reaction_file.is_file() and reaction_file.suffix == ".json":
+                data = load_tweet_json(reaction_file)
+                if data:
+                    reaction_lookup[str(reaction_file.stem)] = data
     reaction_files_on_disk = len(reaction_lookup)
 
     # Flatten structure.json into (child, parent, parent_type) edges.
@@ -298,7 +313,7 @@ def convert(pheme_root: str, events: list, out_dir: str):
             if not label_dir.exists():
                 continue
 
-            thread_dirs = [d for d in label_dir.iterdir() if d.is_dir()]
+            thread_dirs = [d for d in visible_entries(label_dir) if d.is_dir()]
             skipped = 0
             event_reaction_files = 0
             event_structure_edges = 0

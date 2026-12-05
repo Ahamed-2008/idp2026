@@ -22,7 +22,6 @@ venv/
 
 # OS & Database
 .DS_Store
-*.db
 *.sqlite3
 
-all-rnr-annotated-threads/
+# all-rnr-annotated-threads/
