@@ -4,6 +4,7 @@ data/processed/*
 data/external/*
 outputs/graphs/*
 outputs/models/*
+outputs/audit/*
 !data/raw/.gitkeep
 !data/processed/.gitkeep
 !data/external/.gitkeep
