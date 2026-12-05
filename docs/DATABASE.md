@@ -1,15 +1,15 @@
 # PHEME SQLite Database Documentation
 
 * **Database File**: `data/processed/pheme.db`
-* **Schema DDL**: [src/data/schema.sql](file:///home/guru-saran/Documents/idp2026/src/data/schema.sql)
-* **Rebuild Script**: [src/data/load_pheme_db.py](file:///home/guru-saran/Documents/idp2026/src/data/load_pheme_db.py)
-* **Dataset Guide**: [docs/DATA_SETUP.md](file:///home/guru-saran/Documents/idp2026/docs/DATA_SETUP.md)
+* **Schema DDL**: [src/data/schema.sql](../src/data/schema.sql)
+* **Rebuild Script**: [src/data/load_pheme_db.py](../src/data/load_pheme_db.py)
+* **Dataset Guide**: [docs/DATA_SETUP.md](DATA_SETUP.md)
 
 ---
 
 ## 1. Overview & Architecture
 
-The **PHEME SQLite Database** (`pheme.db`) consolidates **over 100,000 scattered JSON files** from the PHEME 9-event dataset into a normalized, single-file relational database. It serves as the primary data store for the **Q-MisinfoGuard** pipeline, feeding graph construction ([build_propagation_graph.py](file:///home/guru-saran/Documents/idp2026/src/graph/build_propagation_graph.py)), GNN spread modeling (Phase 2), and intervention optimization (Phase 3).
+The **PHEME SQLite Database** (`pheme.db`) consolidates PHEME's source and reaction records into a normalized, single-file relational database. It is the canonical data source for graph construction in proposal Module 5.3 and the planned spread-risk prediction work in Module 5.4. The current graph builder is [build_cascades.py](../src/graph/build_cascades.py); the CSV-based builder is legacy.
 
 Current rebuilt database totals: 6,425 threads, 104,582 tweets, 95,321 interactions, 0 interaction children without a tweet row, and 5,083 evidence links. The interaction total increased by 406 after retaining every structure root and repairing the joined-ID key in the ebola-essien thread.
 
@@ -225,38 +225,17 @@ WHERE th.is_rumour = 'rumour' AND th.veracity IS NOT NULL
 GROUP BY th.veracity;
 ```
 
-### Recipe 3: Exporting to `interactions.csv` (for `build_propagation_graph.py`)
-Generates the exact CSV format expected by [build_propagation_graph.py](file:///home/guru-saran/Documents/idp2026/src/graph/build_propagation_graph.py):
-```sql
--- Root source tweets (parent_id is empty)
-SELECT 
-    t.tweet_id AS post_id,
-    t.user_id,
-    '' AS parent_id,
-    'root' AS parent_type,
-    'source' AS interaction_type,
-    t.created_at AS timestamp,
-    th.event
-FROM threads th
-JOIN tweets t ON th.thread_id = t.thread_id AND t.is_source = 1
-WHERE th.event = 'charliehebdo'
-
-UNION ALL
-
--- Child reply interactions
-SELECT 
-    i.child_id AS post_id,
-    COALESCE(t.user_id, '') AS user_id,
-    i.parent_id,
-    i.parent_type,
-    i.interaction_type,
-    i.timestamp,
-    th.event
-FROM interactions i
-JOIN threads th ON i.thread_id = th.thread_id
-LEFT JOIN tweets t ON i.thread_id = t.thread_id AND i.child_id = t.tweet_id
-WHERE th.event = 'charliehebdo';
+### Recipe 3: Build Cascade Graphs
+Run the SQLite-backed graph builder from the repository root:
+```bash
+python src/graph/build_cascades.py \
+    --db-path data/processed/pheme.db \
+    --out-dir outputs/graphs \
+    --window-minutes 60 \
+    --horizon-hours 24
 ```
+
+The builder creates one window-truncated directed graph per thread and event, with graph-level counts for the window, horizon, and full cascade. It computes centralities after truncation and excludes crawl-time engagement snapshots from node and edge features.
 
 ### Recipe 4: Top Spreaders of False Claims
 Identifies accounts that frequently authored or amplified false rumors:

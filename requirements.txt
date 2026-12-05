@@ -14,3 +14,6 @@ qiskit-optimization>=0.6
 
 # Dashboard
 streamlit>=1.28
+
+# Tests
+pytest>=7.0

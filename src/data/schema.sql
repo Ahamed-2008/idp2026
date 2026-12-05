@@ -16,7 +16,7 @@ PRAGMA foreign_keys = ON;
 -- ----------------------------------------------------------------------------
 -- 1. THREADS
 -- Stores ground truth claim annotations, veracity labels, and story metadata
--- for each conversational thread / cascade.
+-- for each PHEME thread row, which anchors one reply cascade.
 -- ----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS threads (
     thread_id           TEXT PRIMARY KEY,              -- Thread folder name (root tweet ID)
