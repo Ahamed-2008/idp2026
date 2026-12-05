@@ -23,5 +23,9 @@ venv/
 # OS & Database
 .DS_Store
 *.sqlite3
+*.db
 
-# all-rnr-annotated-threads/
+all-rnr-annotated-threads/
+
+# Small, tracked sample fixture
+!data/samples/sample_threads.json
