@@ -247,3 +247,36 @@ def test_source_out_degree_counts_direct_replies(tmp_path: Path) -> None:
     for reply_id in ("r1", "r2", "r3"):
         assert graph.nodes[reply_id]["in_degree"] == 1
         assert graph.nodes[reply_id]["out_degree"] == 0
+
+
+def test_child_with_kept_time_is_dropped_when_parent_unknown(tmp_path: Path, caplog: object) -> None:
+    db_path = tmp_path / "pheme.db"
+    connection = create_database(db_path)
+    thread_id = "orphan-child-thread"
+    source_ms = 1_000_000
+    add_thread(
+        connection,
+        thread_id,
+        source_ms,
+        (
+            ("parent-unknown", thread_id, 0, 1),
+            ("child-known", "parent-unknown", source_ms + 120_000, 2),
+        ),
+    )
+    out_dir = tmp_path / "graphs"
+
+    with caplog.at_level("INFO"):
+        manifest = build_cascades(db_path, out_dir, window_minutes=60)
+    graph = read_graph(out_dir, thread_id)
+
+    assert "child-known" not in graph.nodes
+    assert "parent-unknown" not in graph.nodes
+    assert list(graph.nodes) == [thread_id]
+    assert graph.number_of_edges() == 0
+    assert manifest[0]["n_replies_in_window"] == 0
+    assert manifest[0]["n_replies_total"] == 2
+    assert manifest[0]["n_unknown_time_nodes"] == 1
+    import networkx as nx
+
+    assert nx.is_weakly_connected(graph)
+    assert "dropped 1 edges because the parent is outside the window" in caplog.text

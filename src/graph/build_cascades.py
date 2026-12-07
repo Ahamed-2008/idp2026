@@ -213,29 +213,27 @@ def _build_thread_graph(
             thread_id,
         )
 
-    kept_ids = {
-        tweet_id
-        for tweet_id, attributes in node_data.items()
-        if window_seconds is None
-        or (
-            attributes["t_rel_seconds"] is not None
-            and attributes["t_rel_seconds"] <= window_seconds
-        )
-    }
-    kept_ids.add(thread_id)
-    if source_time_unknown:
-        kept_ids = {thread_id}
+    def _time_kept(attributes: Dict[str, Any]) -> bool:
+        if window_seconds is None:
+            return True
+        relative_seconds = attributes["t_rel_seconds"]
+        return relative_seconds is not None and relative_seconds <= window_seconds
+
+    kept_ids = {thread_id}
     graph = nx.DiGraph()
-    for tweet_id in kept_ids:
-        graph.add_node(tweet_id, **node_data[tweet_id])
+    graph.add_node(thread_id, **node_data[thread_id])
 
     dropped_parent_edges = 0
-    for parent_id, child_id, interaction_type in edge_data:
-        parent_kept = parent_id in kept_ids
-        child_kept = child_id in kept_ids
-        if child_kept and not parent_kept:
-            dropped_parent_edges += 1
-        if parent_kept and child_kept:
+    if not source_time_unknown:
+        for parent_id, child_id, interaction_type in edge_data:
+            child_attributes = node_data.get(child_id)
+            if child_attributes is None or not _time_kept(child_attributes):
+                continue
+            if parent_id not in kept_ids:
+                dropped_parent_edges += 1
+                continue
+            kept_ids.add(child_id)
+            graph.add_node(child_id, **child_attributes)
             graph.add_edge(parent_id, child_id, interaction_type=interaction_type)
 
     if dropped_parent_edges:
@@ -244,6 +242,8 @@ def _build_thread_graph(
             thread_id,
             dropped_parent_edges,
         )
+    if not nx.is_weakly_connected(graph):
+        logging.error("Thread %s: window graph is not weakly connected", thread_id)
 
     degree = nx.degree_centrality(graph)
     betweenness = nx.betweenness_centrality(graph)
