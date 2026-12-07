@@ -159,6 +159,7 @@ def test_manifest_counts_match_database(tmp_path: Path) -> None:
         "window_minutes": 60,
         "n_nodes_in_window": 2,
         "n_unknown_time_nodes": 0,
+        "n_negative_time_nodes": 0,
         "n_replies_in_window": 1,
         "n_replies_after_window_to_horizon": 1,
         "n_replies_total": 3,
@@ -205,6 +206,28 @@ def test_unknown_source_time_builds_source_only_graph_with_warning(
     assert manifest[0]["n_unknown_time_nodes"] == 1
     assert "unknown source timestamp" in caplog.text
     assert thread_id in caplog.text
+
+
+def test_negative_time_reply_is_counted(tmp_path: Path, caplog: object) -> None:
+    db_path = tmp_path / "pheme.db"
+    connection = create_database(db_path)
+    source_ms = 1_000_000
+    thread_id = "negative-time-thread"
+    add_thread(
+        connection,
+        thread_id,
+        source_ms,
+        (("early-reply", thread_id, source_ms - 60_000, 1),),
+    )
+    out_dir = tmp_path / "graphs"
+
+    with caplog.at_level("INFO"):
+        manifest = build_cascades(db_path, out_dir, window_minutes=60)
+    graph = read_graph(out_dir, thread_id)
+
+    assert "early-reply" in graph.nodes
+    assert manifest[0]["n_negative_time_nodes"] == 1
+    assert "negative relative time" in caplog.text.lower()
 
 
 def test_source_only_graph_has_zero_degree_features(tmp_path: Path) -> None:

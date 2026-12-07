@@ -25,6 +25,7 @@ GRAPH_ATTRIBUTES = [
     "window_minutes",
     "n_nodes_in_window",
     "n_unknown_time_nodes",
+    "n_negative_time_nodes",
     "n_replies_in_window",
     "n_replies_after_window_to_horizon",  # future information; target components only, never model features
     "n_replies_total",  # future information; target components only, never model features
@@ -131,7 +132,7 @@ def _build_thread_graph(
     window_minutes: Optional[int],
     horizon_hours: float,
     detection_scores: Dict[str, Dict[str, Any]],
-) -> Tuple[nx.DiGraph, int, bool, int]:
+) -> Tuple[nx.DiGraph, int, bool, int, int]:
     """Build one cascade graph, truncating it before calculating centralities."""
     first_row = rows[0]
     thread_id = str(first_row["thread_id"])
@@ -206,6 +207,17 @@ def _build_thread_graph(
         for tweet_id, attributes in node_data.items()
         if tweet_id != thread_id and attributes["t_rel_seconds"] is None
     }
+    negative_time_node_ids = {
+        tweet_id
+        for tweet_id, attributes in node_data.items()
+        if attributes["t_rel_seconds"] is not None and attributes["t_rel_seconds"] < 0
+    }
+    if negative_time_node_ids:
+        logging.warning(
+            "Thread %s has %s nodes with negative relative time",
+            thread_id,
+            len(negative_time_node_ids),
+        )
     source_time_unknown = source_ms == 0
     if source_time_unknown:
         logging.warning(
@@ -264,11 +276,12 @@ def _build_thread_graph(
         "window_minutes": window_minutes,
         "n_nodes_in_window": graph.number_of_nodes(),
         "n_unknown_time_nodes": len(unknown_time_node_ids),
+        "n_negative_time_nodes": len(negative_time_node_ids),
         "n_replies_in_window": graph.number_of_edges(),
         "n_replies_after_window_to_horizon": after_window_to_horizon,
         "n_replies_total": total_replies,
     })
-    return graph, dropped_parent_edges, source_time_unknown, len(unknown_time_node_ids)
+    return graph, dropped_parent_edges, source_time_unknown, len(unknown_time_node_ids), len(negative_time_node_ids)
 
 
 def build_cascades(
@@ -303,13 +316,21 @@ def build_cascades(
     total_dropped_parent_edges = 0
     threads_with_unknown_source_time = 0
     nodes_with_unknown_time = 0
+    nodes_with_negative_time = 0
     for thread_id, rows in groups.items():
-        graph, dropped_parent_edges, source_time_unknown, unknown_time_nodes = _build_thread_graph(
+        (
+            graph,
+            dropped_parent_edges,
+            source_time_unknown,
+            unknown_time_nodes,
+            negative_time_nodes,
+        ) = _build_thread_graph(
             rows, window_minutes, horizon_hours, detection_scores
         )
         total_dropped_parent_edges += dropped_parent_edges
         threads_with_unknown_source_time += source_time_unknown
         nodes_with_unknown_time += unknown_time_nodes
+        nodes_with_negative_time += negative_time_nodes
         event = str(graph.graph["event"])
         graphs_by_event[event][thread_id] = graph
         manifest.append({key: graph.graph[key] for key in GRAPH_ATTRIBUTES})
@@ -332,6 +353,7 @@ def build_cascades(
         threads_with_unknown_source_time,
         nodes_with_unknown_time,
     )
+    logging.info("Nodes with negative relative time: %s", nodes_with_negative_time)
     return manifest
 
 
