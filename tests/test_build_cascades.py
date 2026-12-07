@@ -4,7 +4,11 @@ import sqlite3
 from pathlib import Path
 from typing import Dict, Tuple
 
-from src.graph.build_cascades import build_cascades
+import argparse
+
+import pytest
+
+from src.graph.build_cascades import build_cascades, parse_window_minutes
 
 
 def create_database(path: Path) -> sqlite3.Connection:
@@ -228,6 +232,28 @@ def test_negative_time_reply_is_counted(tmp_path: Path, caplog: object) -> None:
     assert "early-reply" in graph.nodes
     assert manifest[0]["n_negative_time_nodes"] == 1
     assert "negative relative time" in caplog.text.lower()
+
+
+def test_parse_window_minutes_rejects_non_integer() -> None:
+    with pytest.raises(argparse.ArgumentTypeError):
+        parse_window_minutes("abc")
+
+
+def test_unknown_event_returns_empty_manifest(tmp_path: Path, caplog: object) -> None:
+    db_path = tmp_path / "pheme.db"
+    connection = create_database(db_path)
+    add_thread(connection, "source-only", 1_000_000)
+    out_dir = tmp_path / "graphs"
+
+    with caplog.at_level("INFO"):
+        manifest = build_cascades(db_path, out_dir, events=["no-such-event"])
+
+    assert manifest == []
+    with (out_dir / "manifest.csv").open(newline="", encoding="utf-8") as manifest_file:
+        rows = list(csv.DictReader(manifest_file))
+    assert rows == []
+    assert "Available events" in caplog.text
+    assert "fixture-event" in caplog.text
 
 
 def test_source_only_graph_has_zero_degree_features(tmp_path: Path) -> None:

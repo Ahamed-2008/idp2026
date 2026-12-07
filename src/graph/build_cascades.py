@@ -31,7 +31,9 @@ GRAPH_ATTRIBUTES = [
     "n_replies_total",  # future information; target components only, never model features
 ]
 
-CASCADE_QUERY = """
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+CASCADE_QUERY_BASE = """
 SELECT
     th.thread_id,
     th.event,
@@ -58,8 +60,9 @@ LEFT JOIN tweets child
     ON child.thread_id = i.thread_id AND child.tweet_id = i.child_id
 LEFT JOIN tweets parent
     ON parent.thread_id = i.thread_id AND parent.tweet_id = i.parent_id
-ORDER BY th.event, th.thread_id, i.depth, i.created_ms, i.child_id
 """
+CASCADE_QUERY_ORDER = "ORDER BY th.event, th.thread_id, i.depth, i.created_ms, i.child_id"
+
 
 
 def load_detection_scores(path: Optional[Path]) -> Dict[str, Dict[str, Any]]:
@@ -297,17 +300,32 @@ def build_cascades(
     connection = sqlite3.connect(str(db_path))
     connection.row_factory = sqlite3.Row
     parameters: List[str] = []
-    query = CASCADE_QUERY
+    query = CASCADE_QUERY_BASE
     if events:
         placeholders = ",".join("?" for _ in events)
-        query = query.replace(
-            "ORDER BY th.event",
-            "WHERE th.event IN ({})\nORDER BY th.event".format(placeholders),
-        )
+        query += "WHERE th.event IN ({})\n".format(placeholders)
         parameters.extend(str(event) for event in events)
+    query += CASCADE_QUERY_ORDER
     groups: Dict[str, List[sqlite3.Row]] = defaultdict(list)
     for row in connection.execute(query, parameters):
         groups[str(row["thread_id"])].append(row)
+    if events and not groups:
+        distinct_events = [
+            str(row["event"])
+            for row in connection.execute("SELECT DISTINCT event FROM threads ORDER BY event")
+        ]
+        logging.error(
+            "No threads matched events %s. Available events: %s",
+            [str(event) for event in events],
+            distinct_events,
+        )
+        connection.close()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        manifest_path = out_dir / "manifest.csv"
+        with manifest_path.open("w", newline="", encoding="utf-8") as output_file:
+            writer = csv.DictWriter(output_file, fieldnames=GRAPH_ATTRIBUTES)
+            writer.writeheader()
+        return []
     connection.close()
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -361,7 +379,12 @@ def parse_window_minutes(value: str) -> Optional[int]:
     """Parse an integer window or the diagnostic-only value 'none'."""
     if value.lower() == "none":
         return None
-    minutes = int(value)
+    try:
+        minutes = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(
+            "window minutes must be an integer or 'none'"
+        ) from error
     if minutes < 0:
         raise argparse.ArgumentTypeError("window minutes must be non-negative")
     return minutes
@@ -370,8 +393,16 @@ def parse_window_minutes(value: str) -> Optional[int]:
 def main() -> None:
     """Parse command-line options and build cascade graphs."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--db-path", type=Path, default=Path("data/processed/pheme.db"))
-    parser.add_argument("--out-dir", type=Path, default=Path("outputs/graphs"))
+    parser.add_argument(
+        "--db-path",
+        type=Path,
+        default=REPO_ROOT / "data/processed/pheme.db",
+    )
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        default=REPO_ROOT / "outputs/graphs",
+    )
     parser.add_argument(
         "--window-minutes",
         type=parse_window_minutes,
@@ -380,7 +411,12 @@ def main() -> None:
     )
     parser.add_argument("--horizon-hours", type=float, default=24)
     parser.add_argument("--detection-json", type=Path, default=None)
-    parser.add_argument("--events", nargs="*", default=None)
+    parser.add_argument(
+        "--events",
+        nargs="*",
+        default=None,
+        help="Exact event names, for example charliehebdo",
+    )
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
     manifest = build_cascades(
