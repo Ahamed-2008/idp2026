@@ -158,6 +158,7 @@ def test_manifest_counts_match_database(tmp_path: Path) -> None:
         "veracity": "unverified",
         "window_minutes": 60,
         "n_nodes_in_window": 2,
+        "n_unknown_time_nodes": 0,
         "n_replies_in_window": 1,
         "n_replies_after_window_to_horizon": 1,
         "n_replies_total": 3,
@@ -165,3 +166,84 @@ def test_manifest_counts_match_database(tmp_path: Path) -> None:
     with (out_dir / "manifest.csv").open(newline="", encoding="utf-8") as manifest_file:
         csv_rows = list(csv.DictReader(manifest_file))
     assert csv_rows[0]["n_replies_total"] == "3"
+
+
+def test_unknown_reply_time_is_excluded_and_counted(tmp_path: Path) -> None:
+    db_path = tmp_path / "pheme.db"
+    connection = create_database(db_path)
+    thread_id = "unknown-reply-thread"
+    add_thread(connection, thread_id, 1_000_000, (("unknown-reply", thread_id, 0, 1),))
+    out_dir = tmp_path / "graphs"
+
+    manifest = build_cascades(db_path, out_dir, window_minutes=60)
+    graph = read_graph(out_dir, thread_id)
+
+    assert list(graph.nodes) == [thread_id]
+    assert manifest[0]["n_unknown_time_nodes"] == 1
+
+    diagnostic_out = tmp_path / "diagnostic-graphs"
+    diagnostic_manifest = build_cascades(db_path, diagnostic_out, window_minutes=None)
+    diagnostic_graph = read_graph(diagnostic_out, thread_id)
+    assert "unknown-reply" in diagnostic_graph
+    assert diagnostic_manifest[0]["n_unknown_time_nodes"] == 1
+
+
+def test_unknown_source_time_builds_source_only_graph_with_warning(
+    tmp_path: Path,
+    caplog: object,
+) -> None:
+    db_path = tmp_path / "pheme.db"
+    connection = create_database(db_path)
+    thread_id = "unknown-source-thread"
+    add_thread(connection, thread_id, 0, (("reply", thread_id, 1_000_000, 1),))
+    out_dir = tmp_path / "graphs"
+
+    manifest = build_cascades(db_path, out_dir, window_minutes=60)
+    graph = read_graph(out_dir, thread_id)
+
+    assert list(graph.nodes) == [thread_id]
+    assert manifest[0]["n_unknown_time_nodes"] == 1
+    assert "unknown source timestamp" in caplog.text
+    assert thread_id in caplog.text
+
+
+def test_source_only_graph_has_zero_degree_features(tmp_path: Path) -> None:
+    db_path = tmp_path / "pheme.db"
+    connection = create_database(db_path)
+    add_thread(connection, "source-only", 1_000_000)
+    out_dir = tmp_path / "graphs"
+
+    build_cascades(db_path, out_dir)
+    graph = read_graph(out_dir, "source-only")
+    node = graph.nodes["source-only"]
+
+    assert node["degree_centrality"] == 0.0
+    assert node["out_degree"] == 0
+    assert node["in_degree"] == 0
+
+
+def test_source_out_degree_counts_direct_replies(tmp_path: Path) -> None:
+    db_path = tmp_path / "pheme.db"
+    connection = create_database(db_path)
+    source_ms = 1_000_000
+    thread_id = "star-thread"
+    add_thread(
+        connection,
+        thread_id,
+        source_ms,
+        (
+            ("r1", thread_id, source_ms + 60_000, 1),
+            ("r2", thread_id, source_ms + 120_000, 1),
+            ("r3", thread_id, source_ms + 180_000, 1),
+        ),
+    )
+    out_dir = tmp_path / "graphs"
+
+    build_cascades(db_path, out_dir, window_minutes=60)
+    graph = read_graph(out_dir, thread_id)
+
+    assert graph.nodes[thread_id]["out_degree"] == 3
+    assert graph.nodes[thread_id]["in_degree"] == 0
+    for reply_id in ("r1", "r2", "r3"):
+        assert graph.nodes[reply_id]["in_degree"] == 1
+        assert graph.nodes[reply_id]["out_degree"] == 0

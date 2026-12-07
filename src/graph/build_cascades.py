@@ -1,4 +1,8 @@
-"""Build window-truncated cascade graphs from the canonical PHEME SQLite database."""
+"""Build window-truncated cascade graphs from the canonical PHEME SQLite database.
+
+Normalized degree centrality saturates at 1.0 for stars; prefer `in_degree` and
+`out_degree` (raw window-graph counts) as model features.
+"""
 
 import argparse
 import csv
@@ -20,9 +24,10 @@ GRAPH_ATTRIBUTES = [
     "veracity",
     "window_minutes",
     "n_nodes_in_window",
+    "n_unknown_time_nodes",
     "n_replies_in_window",
-    "n_replies_after_window_to_horizon",
-    "n_replies_total",
+    "n_replies_after_window_to_horizon",  # future information; target components only, never model features
+    "n_replies_total",  # future information; target components only, never model features
 ]
 
 CASCADE_QUERY = """
@@ -41,6 +46,7 @@ SELECT
     i.created_ms AS interaction_created_ms,
     parent.user_id AS parent_user_id,
     parent.created_ms AS parent_created_ms,
+    child.tweet_id AS child_tweet_id,
     child.user_id AS child_user_id,
     child.created_ms AS child_created_ms
 FROM threads th
@@ -90,17 +96,19 @@ def _integer(value: Any) -> int:
     return int(value) if value is not None else 0
 
 
-def _relative_seconds(source_ms: int, tweet_ms: int) -> float:
-    """Return relative seconds, using zero when either timestamp is unknown."""
+def _relative_seconds(source_ms: Optional[int], tweet_ms: Optional[int]) -> Optional[float]:
+    """Return relative seconds, or None when either timestamp is unknown."""
     if source_ms == 0 or tweet_ms == 0:
-        return 0.0
+        return None
+    if source_ms is None or tweet_ms is None:
+        return None
     return (tweet_ms - source_ms) / 1000.0
 
 
 def _node_attributes(
     tweet_id: str,
     depth: int,
-    relative_seconds: float,
+    relative_seconds: Optional[float],
     user_id: Optional[str],
     interaction_type: Optional[str],
     detection_scores: Dict[str, Dict[str, Any]],
@@ -123,7 +131,7 @@ def _build_thread_graph(
     window_minutes: Optional[int],
     horizon_hours: float,
     detection_scores: Dict[str, Dict[str, Any]],
-) -> Tuple[nx.DiGraph, int]:
+) -> Tuple[nx.DiGraph, int, bool, int]:
     """Build one cascade graph, truncating it before calculating centralities."""
     first_row = rows[0]
     thread_id = str(first_row["thread_id"])
@@ -150,8 +158,9 @@ def _build_thread_graph(
         total_replies += 1
         parent_id = str(row["parent_id"])
         child_id = str(row["child_id"])
-        child_ms = _integer(row["child_created_ms"])
-        if child_ms == 0:
+        if row["child_tweet_id"] is not None:
+            child_ms = _integer(row["child_created_ms"])
+        else:
             child_ms = _integer(row["interaction_created_ms"])
         child_relative = _relative_seconds(source_ms, child_ms)
         depth = _integer(row["depth"])
@@ -186,17 +195,36 @@ def _build_thread_graph(
         edge_data.append((parent_id, child_id, row["interaction_type"]))
         if (
             window_seconds is not None
+            and child_relative is not None
             and child_relative > window_seconds
             and child_relative <= horizon_seconds
         ):
             after_window_to_horizon += 1
 
+    unknown_time_node_ids = {
+        tweet_id
+        for tweet_id, attributes in node_data.items()
+        if tweet_id != thread_id and attributes["t_rel_seconds"] is None
+    }
+    source_time_unknown = source_ms == 0
+    if source_time_unknown:
+        logging.warning(
+            "Thread %s has unknown source timestamp; building source-only graph",
+            thread_id,
+        )
+
     kept_ids = {
         tweet_id
         for tweet_id, attributes in node_data.items()
-        if window_seconds is None or attributes["t_rel_seconds"] <= window_seconds
+        if window_seconds is None
+        or (
+            attributes["t_rel_seconds"] is not None
+            and attributes["t_rel_seconds"] <= window_seconds
+        )
     }
     kept_ids.add(thread_id)
+    if source_time_unknown:
+        kept_ids = {thread_id}
     graph = nx.DiGraph()
     for tweet_id in kept_ids:
         graph.add_node(tweet_id, **node_data[tweet_id])
@@ -221,9 +249,12 @@ def _build_thread_graph(
     betweenness = nx.betweenness_centrality(graph)
     pagerank = nx.pagerank(graph)
     for tweet_id in graph.nodes:
-        graph.nodes[tweet_id]["degree_centrality"] = degree[tweet_id]
+        degree_centrality = 0.0 if graph.number_of_nodes() == 1 else degree[tweet_id]
+        graph.nodes[tweet_id]["degree_centrality"] = degree_centrality
         graph.nodes[tweet_id]["betweenness_centrality"] = betweenness[tweet_id]
         graph.nodes[tweet_id]["pagerank"] = pagerank[tweet_id]
+        graph.nodes[tweet_id]["in_degree"] = graph.in_degree(tweet_id)
+        graph.nodes[tweet_id]["out_degree"] = graph.out_degree(tweet_id)
 
     graph.graph.update({
         "thread_id": thread_id,
@@ -232,11 +263,12 @@ def _build_thread_graph(
         "veracity": first_row["veracity"],
         "window_minutes": window_minutes,
         "n_nodes_in_window": graph.number_of_nodes(),
+        "n_unknown_time_nodes": len(unknown_time_node_ids),
         "n_replies_in_window": graph.number_of_edges(),
         "n_replies_after_window_to_horizon": after_window_to_horizon,
         "n_replies_total": total_replies,
     })
-    return graph, dropped_parent_edges
+    return graph, dropped_parent_edges, source_time_unknown, len(unknown_time_node_ids)
 
 
 def build_cascades(
@@ -269,11 +301,15 @@ def build_cascades(
     graphs_by_event: Dict[str, Dict[str, nx.DiGraph]] = defaultdict(dict)
     manifest: List[Dict[str, Any]] = []
     total_dropped_parent_edges = 0
+    threads_with_unknown_source_time = 0
+    nodes_with_unknown_time = 0
     for thread_id, rows in groups.items():
-        graph, dropped_parent_edges = _build_thread_graph(
+        graph, dropped_parent_edges, source_time_unknown, unknown_time_nodes = _build_thread_graph(
             rows, window_minutes, horizon_hours, detection_scores
         )
         total_dropped_parent_edges += dropped_parent_edges
+        threads_with_unknown_source_time += source_time_unknown
+        nodes_with_unknown_time += unknown_time_nodes
         event = str(graph.graph["event"])
         graphs_by_event[event][thread_id] = graph
         manifest.append({key: graph.graph[key] for key in GRAPH_ATTRIBUTES})
@@ -290,6 +326,11 @@ def build_cascades(
     logging.info(
         "Dropped %s edges because the parent is outside the window",
         total_dropped_parent_edges,
+    )
+    logging.info(
+        "Unknown timestamps: %s threads with unknown source time; %s nodes with unknown time",
+        threads_with_unknown_source_time,
+        nodes_with_unknown_time,
     )
     return manifest
 
