@@ -4,6 +4,7 @@ data/processed/*
 data/external/*
 outputs/graphs/*
 outputs/models/*
+outputs/audit/*
 !data/raw/.gitkeep
 !data/processed/.gitkeep
 !data/external/.gitkeep
@@ -23,6 +24,7 @@ venv/
 # OS & Database
 .DS_Store
 *.sqlite3
+*.db
 
 # Downloaded PHEME archives (keep source datasets out of Git)
 *.tar
@@ -31,3 +33,7 @@ venv/
 *.tgz
 
 all-rnr-annotated-threads/
+all-rnr-annotated-threads/
+
+# Small, tracked sample fixture
+!data/samples/sample_threads.json

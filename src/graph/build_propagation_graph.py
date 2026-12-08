@@ -1,6 +1,9 @@
 """
 Q-MisinfoGuard: Social Graph Construction Module (Module 5.3)
 
+Legacy: this CSV-based builder is retained for reference. Use build_cascades.py
+to build graphs from the canonical pheme.db source.
+
 Builds one propagation graph per misinformation cascade, merging:
   - Detection model output (risk score, label) -> attached to the post node
   - Interaction data (who replied/retweeted whom) -> defines edges

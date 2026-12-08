@@ -6,7 +6,7 @@ into a high-performance, normalized SQLite database.
 
 Schema highlights:
   - PRAGMA foreign_keys = ON enforced on all connections
-  - threads: thread_id (folder name), source_tweet_id (structure.json root),
+  - threads: thread_id (folder/source tweet ID), source_tweet_id (canonical source),
              raw true_flag and misinformation, nullable veracity
   - tweets: composite primary key (thread_id, tweet_id), INSERT OR IGNORE,
             created_ms with Twitter Snowflake fallback, optional raw_json
@@ -15,6 +15,14 @@ Schema highlights:
   - evidence_links: fact-checking URLs, mediatypes, and positions
   - Indexes on threads(event, veracity) and tweets(user_id)
 
+Structure handling:
+  - Every root key of structure.json is walked. Roots other than the source
+    tweet attach to the source tweet at depth 1.
+  - Malformed keys made of several joined tweet IDs are split through the
+    tweet IDs known for the thread.
+  - Structure IDs with no tweet file are skipped with a warning and counted.
+  - Repeated child IDs keep their first parent and are logged.
+
 Note on features:
   Followers, retweet, and favorite counts are collection-time snapshots,
   so they should NOT be treated as dynamic features reflecting cascade state over time.
@@ -22,15 +30,16 @@ Note on features:
 
 import argparse
 import json
-import os
+import logging
+import re
 import sqlite3
-import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 TWITTER_TIME_FORMAT = "%a %b %d %H:%M:%S %z %Y"
 TWITTER_SNOWFLAKE_EPOCH = 1288834974657  # Twitter custom epoch (ms): Nov 04 2010 01:42:54 UTC
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def get_db_connection(db_path: Path) -> sqlite3.Connection:
@@ -126,20 +135,24 @@ def parse_timestamp_and_ms(raw_created_at: Optional[str], tweet_id_str: str) -> 
     """
     Convert raw Twitter created_at to (ISO 8601 string, timestamp_ms).
     Falls back to Twitter Snowflake decode if created_at is missing, empty, or unparseable.
+    Returns ("", 0) if no valid timestamp can be recovered.
     """
     if raw_created_at:
         try:
             dt = datetime.strptime(raw_created_at, TWITTER_TIME_FORMAT)
             ms = int(dt.timestamp() * 1000)
             return dt.isoformat(), ms
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, OverflowError, OSError):
             pass
 
     # Fallback to Snowflake ID calculation
     ms = decode_snowflake_ms(tweet_id_str)
     if ms is not None:
-        dt = datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc)
-        return dt.isoformat(), ms
+        try:
+            dt = datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc)
+            return dt.isoformat(), ms
+        except (ValueError, OverflowError, OSError):
+            pass
 
     return "", 0
 
@@ -214,7 +227,11 @@ def flatten_structure(
     parent_id: str,
     depth: int,
     edges: List[Tuple[str, str, int]],
-    seen_children: Set[str]
+    seen_children: Set[str],
+    known_tweet_ids: Set[str],
+    source_tweet_id: str,
+    tweet_file_ids: Set[str],
+    skipped_ids: Set[str],
 ):
     """
     Recursively walks structure.json's reply tree, flattening to (child_id, parent_id, depth).
@@ -222,12 +239,131 @@ def flatten_structure(
     """
     if not isinstance(tree, dict):
         return
-    for child_id, children in tree.items():
-        if child_id not in seen_children:
-            seen_children.add(child_id)
-            edges.append((child_id, parent_id, depth))
-        if isinstance(children, dict) and children:
-            flatten_structure(children, child_id, depth + 1, edges, seen_children)
+    for raw_child_id, children in tree.items():
+        child_ids = resolve_structure_key(str(raw_child_id), known_tweet_ids)
+        if not child_ids:
+            if isinstance(children, dict) and children:
+                flatten_structure(
+                    children,
+                    source_tweet_id,
+                    1,
+                    edges,
+                    seen_children,
+                    known_tweet_ids,
+                    source_tweet_id,
+                    tweet_file_ids,
+                    skipped_ids,
+                )
+            continue
+        malformed_key = str(raw_child_id) not in child_ids
+        for child_id in child_ids:
+            if child_id == source_tweet_id:
+                logging.warning(
+                    "Structure lists source tweet %s as a reply; ignoring that edge",
+                    child_id,
+                )
+                if isinstance(children, dict) and children:
+                    flatten_structure(
+                        children,
+                        source_tweet_id,
+                        1,
+                        edges,
+                        seen_children,
+                        known_tweet_ids,
+                        source_tweet_id,
+                        tweet_file_ids,
+                        skipped_ids,
+                    )
+                continue
+            if child_id not in tweet_file_ids:
+                if child_id not in skipped_ids:
+                    logging.warning(
+                        "Structure ID %s in thread %s has no tweet file; skipping",
+                        child_id,
+                        source_tweet_id,
+                    )
+                    skipped_ids.add(child_id)
+                if isinstance(children, dict) and children:
+                    flatten_structure(
+                        children,
+                        source_tweet_id,
+                        1,
+                        edges,
+                        seen_children,
+                        known_tweet_ids,
+                        source_tweet_id,
+                        tweet_file_ids,
+                        skipped_ids,
+                    )
+                continue
+
+            edge_parent = source_tweet_id if malformed_key else parent_id
+            edge_depth = 1 if malformed_key else depth
+            if edge_parent != source_tweet_id and edge_parent not in tweet_file_ids:
+                logging.warning(
+                    "Reattaching child ID %s in thread %s to source because parent %s has no tweet file",
+                    child_id,
+                    source_tweet_id,
+                    edge_parent,
+                )
+                edge_parent = source_tweet_id
+                edge_depth = 1
+            if child_id in seen_children:
+                logging.warning(
+                    "Repeated child ID %s in thread %s; keeping its first parent",
+                    child_id,
+                    source_tweet_id,
+                )
+            else:
+                seen_children.add(child_id)
+                edges.append((child_id, edge_parent, edge_depth))
+            if isinstance(children, dict) and children:
+                flatten_structure(
+                    children,
+                    child_id,
+                    edge_depth + 1,
+                    edges,
+                    seen_children,
+                    known_tweet_ids,
+                    source_tweet_id,
+                    tweet_file_ids,
+                    skipped_ids,
+                )
+
+
+def resolve_structure_key(raw_key: str, known_tweet_ids: Set[str]) -> List[str]:
+    """Resolve one hierarchy key, splitting malformed joined IDs when possible."""
+    if raw_key in known_tweet_ids:
+        return [raw_key]
+    if raw_key.isdigit() and len(raw_key) <= 19:
+        return [raw_key]
+
+    digit_text = "".join(re.findall(r"\d+", raw_key))
+    paths: Dict[int, List[Tuple[str, ...]]] = {len(digit_text): [()]}
+    for start in range(len(digit_text) - 1, -1, -1):
+        matches: List[Tuple[str, ...]] = []
+        for end in range(start + 1, len(digit_text) + 1):
+            candidate = digit_text[start:end]
+            if candidate not in known_tweet_ids:
+                continue
+            for suffix in paths.get(end, []):
+                match = (candidate,) + suffix
+                if match not in matches:
+                    matches.append(match)
+                if len(matches) > 1:
+                    break
+            if len(matches) > 1:
+                break
+        if matches:
+            paths[start] = matches
+
+    resolved_paths = paths.get(0, [])
+    if len(resolved_paths) == 1 and resolved_paths[0]:
+        resolved = list(resolved_paths[0])
+        logging.warning("Split malformed structure key %r into tweet IDs %s", raw_key, resolved)
+        return resolved
+    logging.warning("Could not resolve malformed structure key %r", raw_key)
+    return []
 
 
 def process_thread(
@@ -235,8 +371,19 @@ def process_thread(
     label: str,
     event_name: str,
     include_raw_json: bool
-) -> Tuple[Dict[str, Any], List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Process a single thread folder and extract threads, tweets, interactions, and links."""
+) -> Tuple[
+    Dict[str, Any],
+    List[Dict[str, Any]],
+    List[Dict[str, Any]],
+    List[Dict[str, Any]],
+    int,
+]:
+    """
+    Process a single thread folder and extract threads, tweets, interactions, and links.
+
+    Returns (thread_row, tweet_rows, interaction_rows, link_rows, skipped_id_count),
+    where skipped_id_count is the number of structure IDs with no tweet file.
+    """
     thread_id = thread_dir.name
     annotation_path = thread_dir / "annotation.json"
     structure_path = thread_dir / "structure.json"
@@ -263,29 +410,21 @@ def process_thread(
     true_flag = str(true_raw) if true_raw is not None else None
 
     # 2. Structure
-    structure = load_json_file(structure_path)
-    source_tweet_id = None
-    direct_replies = {}
+    structure_value = load_json_file(structure_path)
+    structure = structure_value if isinstance(structure_value, dict) else {}
+    source_tweet_id = thread_id
 
-    if structure:
-        if thread_id in structure:
-            source_tweet_id = thread_id
-            direct_replies = structure[thread_id]
-        elif len(structure) == 1:
-            source_tweet_id = next(iter(structure.keys()))
-            direct_replies = structure[source_tweet_id]
-        else:
-            # Multi-key structure: pick key with non-empty dict or first key
-            keys_with_children = [k for k, v in structure.items() if isinstance(v, dict) and len(v) > 0]
-            source_tweet_id = keys_with_children[0] if keys_with_children else next(iter(structure.keys()))
-            direct_replies = structure[source_tweet_id]
-    else:
-        source_tweet_id = thread_id
+    source_files = [
+        path for path in source_dir.glob("*.json")
+        if not path.name.startswith("._")
+    ] if source_dir.exists() else []
 
-    # Fallback to source tweet file if structure had no keys
-    source_files = [f for f in source_dir.glob("*.json") if not f.name.startswith("._")] if source_dir.exists() else []
-    if not source_tweet_id and source_files:
-        source_tweet_id = source_files[0].stem
+    if source_files and source_files[0].stem != thread_id:
+        logging.warning(
+            "Source tweet file %s does not match thread ID %s; edges use the thread ID",
+            source_files[0].stem,
+            thread_id,
+        )
 
     thread_row = {
         "thread_id": thread_id,
@@ -373,9 +512,93 @@ def process_thread(
     interaction_rows = []
     edges: List[Tuple[str, str, int]] = []
     seen_children: Set[str] = set()
+    tweet_file_ids = {path.stem for path in source_files}
+    if reactions_dir.exists():
+        tweet_file_ids.update(
+            path.stem for path in reactions_dir.glob("*.json")
+            if not path.name.startswith("._")
+        )
+    known_tweet_ids = tweet_file_ids | {thread_id}
+    skipped_ids: Set[str] = set()
 
-    if isinstance(direct_replies, dict):
-        flatten_structure(direct_replies, source_tweet_id, 1, edges, seen_children)
+    for raw_root_id, root_children in structure.items():
+        root_ids = resolve_structure_key(str(raw_root_id), known_tweet_ids)
+        if not root_ids:
+            if isinstance(root_children, dict) and root_children:
+                flatten_structure(
+                    root_children,
+                    source_tweet_id,
+                    1,
+                    edges,
+                    seen_children,
+                    known_tweet_ids,
+                    source_tweet_id,
+                    tweet_file_ids,
+                    skipped_ids,
+                )
+            continue
+        malformed_root = str(raw_root_id) not in root_ids
+        for root_id in root_ids:
+            if root_id == source_tweet_id:
+                flatten_structure(
+                    root_children,
+                    source_tweet_id,
+                    1,
+                    edges,
+                    seen_children,
+                    known_tweet_ids,
+                    source_tweet_id,
+                    tweet_file_ids,
+                    skipped_ids,
+                )
+                continue
+            if root_id not in tweet_file_ids:
+                if root_id not in skipped_ids:
+                    logging.warning(
+                        "Structure ID %s in thread %s has no tweet file; skipping",
+                        root_id,
+                        source_tweet_id,
+                    )
+                    skipped_ids.add(root_id)
+                if isinstance(root_children, dict) and root_children:
+                    flatten_structure(
+                        root_children,
+                        source_tweet_id,
+                        1,
+                        edges,
+                        seen_children,
+                        known_tweet_ids,
+                        source_tweet_id,
+                        tweet_file_ids,
+                        skipped_ids,
+                    )
+                continue
+            if root_id in seen_children:
+                logging.warning(
+                    "Repeated child ID %s in thread %s; keeping its first parent",
+                    root_id,
+                    source_tweet_id,
+                )
+            else:
+                seen_children.add(root_id)
+                edges.append((root_id, source_tweet_id, 1))
+            if malformed_root:
+                logging.warning(
+                    "Reattaching child ID %s in thread %s to source from malformed root key",
+                    root_id,
+                    source_tweet_id,
+                )
+            flatten_structure(
+                root_children,
+                root_id,
+                2,
+                edges,
+                seen_children,
+                known_tweet_ids,
+                source_tweet_id,
+                tweet_file_ids,
+                skipped_ids,
+            )
 
     for child_id, parent_id, depth in edges:
         child_data = reaction_data_map.get(child_id)
@@ -399,7 +622,7 @@ def process_thread(
             "timestamp": iso_time
         })
 
-    return thread_row, tweet_rows, interaction_rows, link_rows
+    return thread_row, tweet_rows, interaction_rows, link_rows, len(skipped_ids)
 
 
 def migrate(pheme_root: Path, db_path: Path, events: Optional[List[str]] = None, include_raw_json: bool = False):
@@ -417,7 +640,7 @@ def migrate(pheme_root: Path, db_path: Path, events: Optional[List[str]] = None,
         event_dirs = [d for d in event_dirs if any(e in d.name for e in events)]
 
     total_attempted_tweets = 0
-    total_attempted_edges = 0
+    total_skipped_ids = 0
 
     thread_batch = []
     tweet_batch = []
@@ -483,7 +706,10 @@ def migrate(pheme_root: Path, db_path: Path, events: Optional[List[str]] = None,
 
             threads = [t for t in cat_dir.iterdir() if t.is_dir() and not t.name.startswith(".")]
             for t_dir in threads:
-                t_row, tw_rows, i_rows, l_rows = process_thread(t_dir, label, clean_event, include_raw_json)
+                t_row, tw_rows, i_rows, l_rows, skipped_count = process_thread(
+                    t_dir, label, clean_event, include_raw_json
+                )
+                total_skipped_ids += skipped_count
 
                 thread_batch.append(t_row)
                 tweet_batch.extend(tw_rows)
@@ -491,7 +717,6 @@ def migrate(pheme_root: Path, db_path: Path, events: Optional[List[str]] = None,
                 link_batch.extend(l_rows)
 
                 total_attempted_tweets += len(tw_rows)
-                total_attempted_edges += len(i_rows)
 
                 if len(tweet_batch) >= 5000:
                     flush_batches()
@@ -526,6 +751,7 @@ def migrate(pheme_root: Path, db_path: Path, events: Optional[List[str]] = None,
     print(f"Ignored duplicate tweets   : {ignored_duplicate_tweets}")
     print(f"Total interaction edges    : {total_interactions}")
     print(f"Edges with no tweet row    : {edges_no_tweet_count}")
+    print(f"Structure IDs skipped (no tweet file): {total_skipped_ids}")
     print(f"Total evidence links       : {total_links}")
     print(f"Distinct link positions    : {distinct_positions}")
 
@@ -536,12 +762,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Migrate PHEME dataset to SQLite")
     parser.add_argument(
         "--pheme-root",
-        default="/home/guru-saran/Documents/idp2026/all-rnr-annotated-threads",
+        default=str(REPO_ROOT / "all-rnr-annotated-threads"),
         help="Path to PHEME all-rnr-annotated-threads directory"
     )
     parser.add_argument(
         "--db-path",
-        default="/home/guru-saran/Documents/idp2026/data/processed/pheme.db",
+        default=str(REPO_ROOT / "data" / "processed" / "pheme.db"),
         help="Target SQLite database file path"
     )
     parser.add_argument(

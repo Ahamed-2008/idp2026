@@ -73,11 +73,13 @@ Total threads loaded       : 6425
 Total tweets in database   : 104582
 Attempted tweet inserts    : 105354
 Ignored duplicate tweets   : 772
-Total interaction edges    : 94915
-Edges with no tweet row    : 1
+Total interaction edges    : 95321
+Edges with no tweet row    : 0
 Total evidence links       : 5083
-Distinct link positions    : ['for', 'observing', 'against', None]
+Distinct link positions    : ['against', 'for', None, 'observing']
 ```
+
+The interaction total increased by 406 after retaining every structure root and repairing the joined-ID key in the ebola-essien thread.
 
 ### Veracity Breakdown in `threads` Table:
 * **Non-rumours**: `4,023` (veracity is `NULL`)
