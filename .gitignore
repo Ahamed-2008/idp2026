@@ -24,4 +24,10 @@ venv/
 .DS_Store
 *.sqlite3
 
-# all-rnr-annotated-threads/
+# Downloaded PHEME archives (keep source datasets out of Git)
+*.tar
+*.tar.gz
+*.tar.bz2
+*.tgz
+
+all-rnr-annotated-threads/
