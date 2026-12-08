@@ -26,6 +26,13 @@ venv/
 *.sqlite3
 *.db
 
+# Downloaded PHEME archives (keep source datasets out of Git)
+*.tar
+*.tar.gz
+*.tar.bz2
+*.tgz
+
+all-rnr-annotated-threads/
 all-rnr-annotated-threads/
 
 # Small, tracked sample fixture
